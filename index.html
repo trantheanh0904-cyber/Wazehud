@@ -264,7 +264,7 @@ async function pump() {
 async function bleConnect() {
   try {
     const dev = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: 'WazeHUD' }, { namePrefix: 'DisplayConnect' }, { services: [NUS] }], optionalServices: [NUS] });
+  acceptAllDevices: true, optionalServices: [NUS] });
     st.dev = dev;
     dev.addEventListener('gattserverdisconnected', onBleDown);
     await bleOpen();
