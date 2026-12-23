@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>HUD-MOTO: dẫn đường vector qua BLE</title>
+<style>
+  body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:14px;background:#0e1222;color:#fff;max-width:640px}
+  h1{font-size:19px;margin:0 0 10px}
+  .card{background:#1a2138;border-radius:12px;padding:12px;margin-bottom:12px}
+  input[type=text]{width:100%;box-sizing:border-box;padding:13px;font-size:17px;border-radius:10px;border:0;margin-bottom:8px}
+  button{padding:13px 14px;font-size:16px;border-radius:10px;border:0;background:#2d6cdf;color:#fff;margin:0 6px 8px 0}
+  button.g{background:#2f8f5b} button.r{background:#a03a3a} button.x{background:#3a4568}
+  button:disabled{opacity:.4}
+  .res{display:block;width:100%;text-align:left;background:#26304f}
+  small{color:#9aa3b5} #log{font:12px/1.5 ui-monospace,Menlo,monospace;color:#9fb0d0;white-space:pre-wrap;max-height:200px;overflow:auto}
+  .row{display:flex;gap:10px;flex-wrap:wrap} .k{color:#9aa3b5}
+  #state{font-size:15px}
+</style>
+</head>
+<body>
+<h1>HUD-MOTO · dẫn đường vector (BLE)</h1>
+
+<div class="card">
+  <div id="state">Chưa kết nối ESP32.</div>
+  <div style="margin-top:8px">
+    <button id="bBle" class="g">1. Kết nối ESP32</button>
+    <button id="bStop" class="r" disabled>Dừng dẫn đường</button>
+  </div>
+  <small>Cần Chrome/Edge (Android, Windows) hoặc Bluefy (iPhone). Trên ESP32 hãy mở app <b>"Vector"</b> trước.</small>
+</div>
+
+<div class="card">
+  <input id="q" type="text" placeholder="2. Nhập địa chỉ hoặc tên địa điểm" autocomplete="off">
+  <button id="bFind">Tìm</button>
+  <button id="bSim" class="x" disabled>Chạy thử (xe giả)</button>
+  <div id="results"></div>
+</div>
+
+<div class="card">
+  <div class="row"><div><span class="k">GPS:</span> <span id="gps">--</span></div>
+  <div><span class="k">Tốc độ:</span> <span id="spd">--</span></div>
+  <div><span class="k">Còn lại:</span> <span id="rem">--</span></div></div>
+  <div id="log"></div>
+</div>
+<small>Dữ liệu bản đồ © OpenStreetMap contributors (ODbL). Đường đi: OSRM (FOSSGIS). Tìm địa chỉ: Nominatim. Chỉ dùng cá nhân, không gửi quá 1 yêu cầu mỗi giây.</small>
+
+<script>
+// ================= CORE (khong dung DOM/API trinh duyet, co the kiem thu bang Node) =================
+const U_M = 0.5;                        // 1 don vi toa do gui sang ESP32 = 0.5 m
+const rad = d => d * Math.PI / 180;
+function mkAnchor(lat, lon) { return { lat, lon, kx: 111320 * Math.cos(rad(lat)), ky: 110574 }; }
+function toXY(a, lat, lon) { return [(lon - a.lon) * a.kx, (lat - a.lat) * a.ky]; }       // met: dong, bac
+function distM(la1, lo1, la2, lo2) {
+  const x = (lo2 - lo1) * Math.cos(rad((la1 + la2) / 2)) * 111320, y = (la2 - la1) * 110574;
+  return Math.hypot(x, y);
+}
+function bearingDeg(la1, lo1, la2, lo2) {
+  const x = (lo2 - lo1) * Math.cos(rad((la1 + la2) / 2)), y = la2 - la1;
+  const b = Math.atan2(x, y) * 180 / Math.PI;
+  return b < 0 ? b + 360 : b;
+}
+function decodePolyline(str, prec) {
+  const f = Math.pow(10, prec); const out = []; let i = 0, la = 0, lo = 0;
+  while (i < str.length) {
+    for (let k = 0; k < 2; k++) {
+      let shift = 0, res = 0, b;
+      do { b = str.charCodeAt(i++) - 63; res |= (b & 31) << shift; shift += 5; } while (b >= 32);
+      const d = (res & 1) ? ~(res >> 1) : (res >> 1);
+      if (k === 0) la += d; else lo += d;
+    }
+    out.push([la / f, lo / f]);
+  }
+  return out;
+}
+// (type, modifier) cua OSRM/Mapbox -> ma huong re cho ESP32 (cung bang voi app_nav.h)
+function trnCode(type, mod) {
+  if (type === 'arrive') return 17;
+  if (type === 'depart') return 1;
+  if (type === 'roundabout' || type === 'rotary' || type === 'roundabout turn' || type === 'exit roundabout' || type === 'exit rotary') {
+    if (mod && mod.startsWith('left')) return 11;
+    if (mod && mod.startsWith('right')) return 12;
+    return 10;
+  }
+  switch (mod) {
+    case 'uturn': return 8; case 'sharp left': return 6; case 'left': return 2; case 'slight left': return 4;
+    case 'straight': return 1; case 'slight right': return 5; case 'right': return 3; case 'sharp right': return 7;
+  }
+  return 1;
+}
+// Lo trinh: pts [[lat,lon]], toa do met XY so voi diem dau, cum = quang duong tich luy
+function buildRoute(osrm) {
+  const rt = osrm.routes[0];
+  const pts = decodePolyline(rt.geometry, 6);
+  const a = mkAnchor(pts[0][0], pts[0][1]);
+  const xy = pts.map(p => toXY(a, p[0], p[1]));
+  const cum = [0];
+  for (let i = 1; i < xy.length; i++) cum.push(cum[i - 1] + Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]));
+  const steps = []; let from = 0;
+  for (const leg of rt.legs) for (const st of leg.steps) {
+    const m = st.maneuver, p = toXY(a, m.location[1], m.location[0]);
+    let best = 1e18, bi = from;
+    for (let i = from; i < xy.length; i++) {
+      const d = Math.hypot(xy[i][0] - p[0], xy[i][1] - p[1]);
+      if (d < best) { best = d; bi = i; }
+      if (best < 1 && d > best + 200) break;
+    }
+    from = bi;
+    steps.push({ type: m.type, mod: m.modifier || '', trn: trnCode(m.type, m.modifier), name: st.name || '', s: cum[bi] });
+  }
+  if (steps.length) steps[steps.length - 1].s = cum[cum.length - 1];
+  return { pts, a, xy, cum, steps, total: cum[cum.length - 1], duration: rt.duration };
+}
+function pointAt(R, s) {                           // vi tri + huong tai quang duong s (cho xe gia)
+  s = Math.max(0, Math.min(R.total, s));
+  let lo = 0, hi = R.xy.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (R.cum[m] <= s) lo = m; else hi = m; }
+  const seg = R.cum[hi] - R.cum[lo], t = seg > 0.01 ? (s - R.cum[lo]) / seg : 0;
+  const x = R.xy[lo][0] + (R.xy[hi][0] - R.xy[lo][0]) * t, y = R.xy[lo][1] + (R.xy[hi][1] - R.xy[lo][1]) * t;
+  let h = Math.atan2(R.xy[hi][0] - R.xy[lo][0], R.xy[hi][1] - R.xy[lo][1]) * 180 / Math.PI; if (h < 0) h += 360;
+  return { x, y, h };
+}
+// Bam lo trinh: tr = {idx, s, off, offCount, valid}
+function trackUpdate(R, tr, x, y) {
+  const n = R.xy.length; if (n < 2) return 0;
+  let from = tr.valid ? tr.idx - 8 : 0, to = tr.valid ? tr.idx + 80 : n - 2;
+  for (let pass = 0; pass < 2; pass++) {
+    from = Math.max(0, from); to = Math.min(n - 2, to);
+    let best = 1e9, bi = from, bt = 0;
+    for (let i = from; i <= to; i++) {
+      const ax = R.xy[i][0], ay = R.xy[i][1], dx = R.xy[i + 1][0] - ax, dy = R.xy[i + 1][1] - ay, l2 = dx * dx + dy * dy;
+      let t = l2 > 1e-6 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0; t = Math.max(0, Math.min(1, t));
+      const d = Math.hypot(x - (ax + dx * t), y - (ay + dy * t));
+      if (d < best) { best = d; bi = i; bt = t; }
+    }
+    if (best > 80 && pass === 0 && tr.valid) { from = 0; to = n - 2; continue; }
+    tr.idx = bi; tr.s = R.cum[bi] + bt * (R.cum[bi + 1] - R.cum[bi]); tr.off = best; tr.valid = true;
+    tr.offCount = best > 40 ? (tr.offCount || 0) + 1 : 0;
+    return best;
+  }
+  return tr.off;
+}
+function nextStepIdx(R, s) {
+  if (!R.steps.length) return -1; if (R.steps.length === 1) return 0;
+  let k = 1; while (k < R.steps.length - 1 && R.steps[k].s <= s + 3) k++;
+  return k;
+}
+// Don gian hoa duong (Douglas-Peucker), pts [[x,y]] don vi met
+function simplify(pts, tol) {
+  if (pts.length < 3) return pts;
+  const keep = new Uint8Array(pts.length); keep[0] = keep[pts.length - 1] = 1;
+  const stack = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop(); let md = 0, mi = -1;
+    const ax = pts[a][0], ay = pts[a][1], dx = pts[b][0] - ax, dy = pts[b][1] - ay, l2 = dx * dx + dy * dy;
+    for (let i = a + 1; i < b; i++) {
+      let t = l2 > 0 ? ((pts[i][0] - ax) * dx + (pts[i][1] - ay) * dy) / l2 : 0; t = Math.max(0, Math.min(1, t));
+      const d = Math.hypot(pts[i][0] - (ax + dx * t), pts[i][1] - (ay + dy * t));
+      if (d > md) { md = d; mi = i; }
+    }
+    if (md > tol && mi > 0) { keep[mi] = 1; stack.push([a, mi], [mi, b]); }
+  }
+  return pts.filter((_, i) => keep[i]);
+}
+// Cat polyline theo vong tron ban kinh Rm quanh goc (0,0): tra ve cac doan nam trong vong
+function clipRuns(pts, Rm) {
+  const runs = []; let cur = [];
+  const inside = p => Math.hypot(p[0], p[1]) <= Rm;
+  for (let i = 0; i < pts.length; i++) {
+    const near = inside(pts[i]) || (i > 0 && inside(pts[i - 1])) || (i + 1 < pts.length && inside(pts[i + 1]));
+    if (near) cur.push(pts[i]); else if (cur.length) { runs.push(cur); cur = []; }
+  }
+  if (cur.length) runs.push(cur);
+  return runs.filter(r => r.length >= 2);
+}
+// Ma hoa polyline thanh mang so nguyen (don vi 0.5 m): [x0,y0,dx1,dy1,...], co the them tien to lop duong
+function encodePoly(pts, cls) {
+  const out = cls === undefined ? [] : [cls]; let px = 0, py = 0;
+  pts.forEach((p, i) => {
+    const x = Math.round(p[0] / U_M), y = Math.round(p[1] / U_M);
+    if (i === 0) out.push(x, y); else out.push(x - px, y - py);
+    px = x; py = y;
+  });
+  return out;
+}
+// Dung "canh" (scene) quanh xe: roads = [{c, pts:[[lat,lon]]}], route R + vi tri hien tai tren lo trinh
+function buildScene(id, anchor, roads, R, tr, radius, limits) {
+  const lim = Object.assign({ polys: 70, pts: 900, routePts: 400 }, limits || {});
+  const cand = [];
+  for (const w of roads) {
+    const xy = w.pts.map(p => toXY(anchor, p[0], p[1]));
+    for (const run of clipRuns(xy, radius)) {
+      const s = simplify(run, 1.5); if (s.length < 2) continue;
+      let dmin = 1e9; for (const p of s) dmin = Math.min(dmin, Math.hypot(p[0], p[1]));
+      cand.push({ c: w.c, pts: s, d: dmin });
+    }
+  }
+  cand.sort((a, b) => (b.c - a.c) || (a.d - b.d));            // duong lon truoc, gan xe truoc
+  const r = []; let total = 0;
+  for (const c of cand) {
+    if (r.length >= lim.polys || total + c.pts.length > lim.pts) continue;
+    r.push(encodePoly(c.pts, c.c)); total += c.pts.length;
+  }
+  let p = [];
+  if (R) {                                                      // doan lo trinh con phia truoc (va chut phia sau)
+    const i0 = Math.max(0, (tr && tr.valid ? tr.idx : 0) - 3);
+    const rp = [];
+    for (let i = i0; i < R.pts.length && rp.length < 4000; i++) {
+      const q = toXY(anchor, R.pts[i][0], R.pts[i][1]);
+      rp.push(q);
+      if (Math.hypot(q[0], q[1]) > radius * 1.6 && rp.length > 2) break;
+    }
+    p = encodePoly(simplify(rp, 1.2).slice(0, lim.routePts));
+  }
+  return { t: 'scene', id, r, p };
+}
+function fmtEta(d) { return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
+// ================= HET CORE =================
+
+// ================= GIAO DIEN + BLE + MANG =================
+const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e', NUS_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e', NUS_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const OSRM = 'https://routing.openstreetmap.de/routed-car/route/v1/driving/';   // may chu FOSSGIS (du phong: router.project-osrm.org)
+const OSRM2 = 'https://router.project-osrm.org/route/v1/driving/';
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
+const SCENE_RADIUS = 520;       // m, ban kinh canh gui sang ESP32
+const ROADS_HALF = 650;         // m, nua canh o cache duong phu
+const $ = id => document.getElementById(id);
+const st = { dev: null, rx: null, tx: null, chunk: 180, queue: [], sending: false,
+  pos: null, hdg: 0, spd: 0, gpsT: 0, R: null, tr: { valid: false }, dest: null, nav: false, sim: false, simS: 0,
+  anchor: null, sceneId: 0, loadingRoads: false, sceneAt: 0, roadCache: null, lastHud: 0, lastSend: 0, offTimer: 0, watch: null };
+
+function log(m) { const l = $('log'); l.textContent = (new Date().toTimeString().slice(0, 8) + ' ' + m + '\n' + l.textContent).slice(0, 4000); }
+function setState(t) { $('state').textContent = t; }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- BLE: ghi tung dong JSON ket thuc "\n", chia nho theo st.chunk ----------
+function enqueue(obj) {
+  const msg = JSON.stringify(obj) + '\n';
+  if (obj.t === 'pose') {                       // chi giu pose moi nhat dang cho
+    const i = st.queue.findIndex(q => q.t === 'pose'); if (i >= 0) st.queue.splice(i, 1);
+  }
+  st.queue.push({ t: obj.t, data: new TextEncoder().encode(msg) });
+  while (st.queue.length > 12) { const i = st.queue.findIndex(q => q.t !== 'scene'); st.queue.splice(i >= 0 ? i : 0, 1); }   // mat ket noi lau: bo bot
+  pump();
+}
+async function pump() {
+  if (st.sending || !st.rx) return;
+  st.sending = true;
+  try {
+    while (st.queue.length && st.rx) {
+      const m = st.queue.shift();
+      for (let o = 0; o < m.data.length;) {
+        const part = m.data.slice(o, o + st.chunk);
+        try { await st.rx.writeValueWithoutResponse(part); o += part.length; }
+        catch (e) {
+          if (st.chunk > 20) { st.chunk = Math.max(20, st.chunk >> 1); log('Giam kich thuoc goi BLE xuong ' + st.chunk); await sleep(30); }
+          else { log('Loi ghi BLE: ' + e.message); await sleep(200); }
+        }
+      }
+      st.lastSend = Date.now();
+    }
+  } finally { st.sending = false; }
+}
+async function bleConnect() {
+  try {
+    const dev = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'WazeHUD' }, { namePrefix: 'DisplayConnect' }, { services: [NUS] }], optionalServices: [NUS] });
+    st.dev = dev;
+    dev.addEventListener('gattserverdisconnected', onBleDown);
+    await bleOpen();
+  } catch (e) { setState('Không kết nối được: ' + e.message); log('BLE: ' + e); }
+}
+async function bleOpen() {
+  setState('Đang kết nối ' + st.dev.name + '...');
+  const srv = await st.dev.gatt.connect();
+  const svc = await srv.getPrimaryService(NUS);
+  st.rx = await svc.getCharacteristic(NUS_RX);
+  try { st.tx = await svc.getCharacteristic(NUS_TX); await st.tx.startNotifications();
+    st.tx.addEventListener('characteristicvaluechanged', e => log('ESP32: ' + new TextDecoder().decode(e.target.value).trim())); } catch (e) { log('Không bật notify (bỏ qua)'); }
+  setState('Đã kết nối ' + st.dev.name); log('BLE OK');
+  $('bSim').disabled = !st.R;
+  st.sceneAt = 0;                                        // gui lai canh ngay
+}
+async function onBleDown() {
+  st.rx = null; setState('Mất kết nối BLE, đang nối lại...'); log('BLE roi');
+  for (let i = 0; i < 20 && st.dev; i++) {
+    await sleep(Math.min(8000, 1000 * (i + 1)));
+    try { await bleOpen(); return; } catch (e) { log('Nối lại lần ' + (i + 1) + ' lỗi'); }
+  }
+  setState('Không nối lại được. Bấm "Kết nối ESP32".');
+}
+
+// ---------- Tim dia chi (Nominatim) va lap lo trinh (OSRM) ----------
+async function geocode(q) {
+  const u = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&countrycodes=vn&accept-language=vi&q=' + encodeURIComponent(q);
+  const r = await fetch(u); if (!r.ok) throw new Error('Nominatim ' + r.status);
+  return (await r.json()).map(x => ({ name: x.display_name, lat: +x.lat, lon: +x.lon }));
+}
+async function fetchRoute(from, to) {
+  const path = `${from.lon.toFixed(6)},${from.lat.toFixed(6)};${to.lon.toFixed(6)},${to.lat.toFixed(6)}?overview=full&geometries=polyline6&steps=true`;
+  for (const base of [OSRM, OSRM2]) {
+    try { const r = await fetch(base + path); if (!r.ok) continue; const j = await r.json(); if (j.code === 'Ok') return buildRoute(j); } catch (e) { /* thu may chu ke tiep */ }
+  }
+  throw new Error('Không tính được lộ trình');
+}
+async function startTo(dest) {
+  let from = st.pos;
+  if (!from) { try { from = await getPositionOnce(); } catch (e) { from = { lat: 10.8231, lon: 106.6297 }; log('Không có GPS, dùng vị trí mặc định (TP.HCM) để thử'); } }
+  setState('Đang tính lộ trình...');
+  st.R = await fetchRoute(from, dest);
+  st.dest = dest; st.tr = { valid: false }; st.nav = true; st.simS = 0; st.sceneAt = 0;
+  $('bStop').disabled = false; $('bSim').disabled = false;
+  log(`Lộ trình ${(st.R.total / 1000).toFixed(1)} km, ${st.R.steps.length} bước`);
+  setState(st.dev ? 'Đang dẫn đường tới ' + dest.name.split(',')[0] : 'Đã có lộ trình. Hãy kết nối ESP32.');
+  ensureLoops();
+}
+
+// ---------- Duong phu quanh xe (Overpass), cache theo o ----------
+const MAJOR = /^(motorway|trunk|primary)(_link)?$/, MID = /^(secondary|tertiary)(_link)?$/;
+async function loadRoads(lat, lon) {
+  const dLat = ROADS_HALF / 110574, dLon = ROADS_HALF / (111320 * Math.cos(rad(lat)));
+  const bb = { s: lat - dLat, n: lat + dLat, w: lon - dLon, e: lon + dLon };
+  const q = `[out:json][timeout:25];way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"](${bb.s.toFixed(5)},${bb.w.toFixed(5)},${bb.n.toFixed(5)},${bb.e.toFixed(5)});out geom;`;
+  for (const url of OVERPASS) {
+    try {
+      const r = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(q), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+      if (!r.ok) continue; const j = await r.json();
+      const ways = [];
+      for (const el of j.elements || []) {
+        if (!el.geometry || el.geometry.length < 2) continue;
+        const h = el.tags && el.tags.highway, sv = el.tags && el.tags.service;
+        if (sv && /parking_aisle|driveway|drive-through/.test(sv)) continue;
+        ways.push({ c: MAJOR.test(h) ? 2 : MID.test(h) ? 1 : 0, pts: el.geometry.map(g => [g.lat, g.lon]) });
+      }
+      st.roadCache = { bb, ways }; log(`Tải ${ways.length} đoạn đường phụ`); return;
+    } catch (e) { /* mirror ke tiep */ }
+  }
+  log('Không tải được đường phụ (vẫn chạy với lộ trình)');
+}
+function needRoads(lat, lon) {
+  const c = st.roadCache; if (!c) return true;
+  const m = 250, kLat = m / 110574, kLon = m / (111320 * Math.cos(rad(lat)));
+  return lat < c.bb.s + kLat || lat > c.bb.n - kLat || lon < c.bb.w + kLon || lon > c.bb.e - kLon;
+}
+
+// ---------- Vong lap: GPS / xe gia -> tracking -> gui canh / pose / hud ----------
+function getPositionOnce() {
+  return new Promise((ok, no) => navigator.geolocation.getCurrentPosition(p => ok({ lat: p.coords.latitude, lon: p.coords.longitude }), e => no(new Error('Không lấy được GPS: ' + e.message)), { enableHighAccuracy: true, timeout: 15000 }));
+}
+function onGps(p) {
+  if (st.sim) return;
+  const c = p.coords, now = Date.now();
+  const prev = st.pos;
+  st.pos = { lat: c.latitude, lon: c.longitude };
+  if (c.speed != null && !isNaN(c.speed)) st.spd = c.speed * 3.6;
+  else if (prev && st.gpsT) { const dt = (now - st.gpsT) / 1000; if (dt > 0.2) st.spd = distM(prev.lat, prev.lon, st.pos.lat, st.pos.lon) / dt * 3.6; }
+  if (c.heading != null && !isNaN(c.heading) && st.spd > 4) st.hdg = c.heading;
+  else if (prev && st.spd > 4 && distM(prev.lat, prev.lon, st.pos.lat, st.pos.lon) > 3) st.hdg = bearingDeg(prev.lat, prev.lon, st.pos.lat, st.pos.lon);
+  st.gpsT = now;
+  $('gps').textContent = '±' + Math.round(c.accuracy) + ' m';
+}
+function startGps() {
+  if (st.watch != null) return;
+  st.watch = navigator.geolocation.watchPosition(onGps, e => log('GPS lỗi: ' + e.message), { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+}
+let loopT = null, wake = null;
+function ensureLoops() {
+  if (!loopT) loopT = setInterval(tick, 200);
+  if (!st.sim) startGps();
+  if (navigator.wakeLock && !wake) navigator.wakeLock.request('screen').then(w => { wake = w; w.addEventListener('release', () => wake = null); }).catch(() => {});
+}
+let lastTick = Date.now(), ticking = false;
+async function tick() {
+  if (ticking) return;
+  ticking = true;
+  try { await tickInner(); } catch (e) { log('Lỗi: ' + e.message); } finally { ticking = false; }
+}
+async function tickInner() {
+  const now = Date.now(), dt = Math.min(0.5, (now - lastTick) / 1000); lastTick = now;
+  if (!st.nav || !st.R) return;
+  // vi tri hien tai: xe gia hoac GPS (noi suy giua cac mau GPS)
+  if (st.sim) {
+    const v = 35 / 3.6; st.simS += v * dt; const pt = pointAt(st.R, st.simS);
+    const lat = st.R.a.lat + pt.y / st.R.a.ky, lon = st.R.a.lon + pt.x / st.R.a.kx;
+    st.pos = { lat, lon }; st.hdg = pt.h; st.spd = 35; $('gps').textContent = 'giả lập';
+  } else if (st.pos && st.spd > 2 && now - st.gpsT < 3000) {        // noi suy giua cac mau GPS (1 Hz)
+    const d = st.spd / 3.6 * dt;
+    st.pos = { lat: st.pos.lat + Math.cos(rad(st.hdg)) * d / 110574, lon: st.pos.lon + Math.sin(rad(st.hdg)) * d / (111320 * Math.cos(rad(st.pos.lat))) };
+  }
+  if (!st.pos) return;
+  const R = st.R, [x, y] = toXY(R.a, st.pos.lat, st.pos.lon);
+  const off = trackUpdate(R, st.tr, x, y);
+  $('spd').textContent = Math.round(st.spd) + ' km/h';
+  const rem = Math.max(0, R.total - st.tr.s);
+  $('rem').textContent = (rem / 1000).toFixed(1) + ' km';
+  if (rem < 20) { log('Đã đến nơi'); enqueue({ t: 'hud', trn: 17, d: 0, s: 'Đã đến nơi', cur: '', eta: '', rem: 0, min: 0 }); st.nav = false; st.sim = false; $('bStop').disabled = true; return; }
+  if (!st.sim && st.tr.offCount >= 4 && now - st.offTimer > 15000) {            // lech duong -> tinh lai
+    st.offTimer = now; log('Lệch đường, tính lại...');
+    try { const R2 = await fetchRoute(st.pos, st.dest); st.R = R2; st.tr = { valid: false }; st.sceneAt = 0; } catch (e) { log(e.message); }
+    return;
+  }
+  if (!st.rx) return;
+  if (needRoads(st.pos.lat, st.pos.lon) && !st.loadingRoads) { st.loadingRoads = true; loadRoads(st.pos.lat, st.pos.lon).finally(() => { st.loadingRoads = false; st.sceneAt = 0; }); }
+  // canh moi khi chua co, xe di xa goc canh > 150 m hoac qua 20 s
+  const farFromAnchor = st.anchor ? distM(st.anchor.lat, st.anchor.lon, st.pos.lat, st.pos.lon) > 150 : true;
+  if (!st.anchor || farFromAnchor || now - st.sceneAt > 20000 || st.sceneAt === 0) {
+    st.anchor = mkAnchor(st.pos.lat, st.pos.lon); st.sceneId++;
+    const scene = buildScene(st.sceneId, st.anchor, st.roadCache ? st.roadCache.ways : [], R, st.tr, SCENE_RADIUS);
+    enqueue(scene); st.sceneAt = now;
+    log(`Gửi cảnh #${st.sceneId}: ${scene.r.length} đường, route ${scene.p.length >> 1} điểm`);
+  }
+  const [ax, ay] = toXY(st.anchor, st.pos.lat, st.pos.lon);
+  enqueue({ t: 'pose', id: st.sceneId, x: Math.round(ax / U_M), y: Math.round(ay / U_M), h: Math.round(st.hdg) % 360, v: Math.round(st.spd) });
+  if (now - st.lastHud > 900) {
+    st.lastHud = now;
+    const k = nextStepIdx(R, st.tr.s), step = R.steps[k], cur = R.steps[Math.max(0, k - 1)];
+    const mins = Math.round(R.duration * (rem / R.total) / 60), eta = fmtEta(new Date(now + mins * 60000));
+    enqueue({ t: 'hud', trn: step.trn, d: Math.max(0, Math.round(step.s - st.tr.s)), s: step.name || (step.trn === 17 ? (st.dest.name || '').split(',')[0] : ''), cur: cur.name || '', eta, rem: Math.round(rem), min: mins });
+  }
+}
+
+// ---------- Nut bam ----------
+$('bBle').onclick = bleConnect;
+$('bFind').onclick = async () => {
+  const q = $('q').value.trim(); if (q.length < 2) return;
+  $('results').innerHTML = 'Đang tìm...';
+  try {
+    const list = await geocode(q); $('results').innerHTML = '';
+    if (!list.length) { $('results').textContent = 'Không có kết quả.'; return; }
+    list.forEach(p => { const b = document.createElement('button'); b.className = 'res'; b.textContent = p.name; b.onclick = async () => {
+      try { st.sim = false; await startTo(p); $('results').innerHTML = ''; } catch (e) { setState(e.message); log(e.message); } }; $('results').appendChild(b); });
+  } catch (e) { $('results').textContent = e.message; }
+};
+$('q').addEventListener('keydown', e => { if (e.key === 'Enter') $('bFind').click(); });
+$('bSim').onclick = () => { if (!st.R) return; st.sim = true; st.nav = true; st.tr = { valid: false }; st.simS = 0; st.sceneAt = 0; lastTick = Date.now(); ensureLoops(); log('Chạy thử: xe giả 35 km/h'); };
+$('bStop').onclick = () => { st.nav = false; st.sim = false; $('bStop').disabled = true; enqueue({ t: 'hud', trn: 0, d: 0, s: 'Đã dừng', cur: '', eta: '', rem: 0, min: 0 }); setState('Đã dừng dẫn đường'); };
+setInterval(() => { if (st.rx && Date.now() - st.lastSend > 10000) enqueue({ t: 'hb' }); }, 2000);
+if (!navigator.bluetooth) setState('Trình duyệt này không hỗ trợ Web Bluetooth. Dùng Chrome (Android/Windows) hoặc Bluefy (iPhone).');
+</script>
+</body>
+</html>
